@@ -20,9 +20,14 @@ export class KimiProvider extends BaseProvider {
 
     const isAlwaysThinking = ALWAYS_THINKING_MODELS.includes(modelId);
     const supportsPreserved = PRESERVED_THINKING_MODELS.includes(modelId);
+    
     const mustPreserve = isAlwaysThinking || supportsPreserved;
 
-    this.injectReasoningIntoHistory(transformed.messages, mustPreserve);
+    if (mustPreserve) {
+      this.injectReasoningIntoHistory(transformed.messages, mustPreserve);
+    } else {
+      this.stripReasoningFromHistory(transformed.messages);
+    }
 
     if (isAlwaysThinking) {
       transformed.thinking = { type: 'enabled', keep: 'all' };

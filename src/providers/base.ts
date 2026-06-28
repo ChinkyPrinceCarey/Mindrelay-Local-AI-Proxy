@@ -116,6 +116,30 @@ export abstract class BaseProvider {
     return injected;
   }
 
+  stripReasoningFromHistory(messages: ChatMessage[]): number {
+    let stripped = 0;
+
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.role !== 'assistant') continue;
+
+      if (msg.reasoning_content !== undefined) {
+        const { reasoning_content, ...rest } = msg;
+        messages[i] = rest as ChatMessage;
+        stripped++;
+      }
+    }
+
+    if (stripped > 0) {
+      logger.translation(
+        `stripped reasoning_content from ${stripped} assistant message(s)`,
+        this.getId()
+      );
+    }
+
+    return stripped;
+  }
+
   cacheFromNonStreamingResponse(
     response: ChatCompletionResponse,
     _originalRequest: ChatCompletionRequest

@@ -9,6 +9,7 @@ import type {
 } from '../types.js';
 import { logger } from '../utils/logger.js';
 import { UpstreamError, MalformedRequestError } from '../utils/errors.js';
+import { logRequest, createRequestId } from '../utils/requestLogger.js';
 
 type ContextRequest = Request & { providerContext: RequestContext };
 
@@ -16,6 +17,7 @@ export async function proxyHandler(req: ContextRequest, res: Response): Promise<
   const startTime = Date.now();
   const { providerContext } = req;
   const provider = registry.getProvider(providerContext.providerId);
+  const requestId = createRequestId();
 
   if (!provider) {
     throw new UpstreamError('Provider not found in registry', 500, providerContext.providerId);
@@ -44,14 +46,43 @@ export async function proxyHandler(req: ContextRequest, res: Response): Promise<
 
   logger.request(req.method, req.path, providerContext.providerId);
 
+  logRequest({
+    timestamp: new Date().toISOString(),
+    requestId,
+    provider: providerContext.providerId,
+    phase: 'incoming',
+    data: body,
+    metadata: {
+      model: body.model,
+      messageCount: body.messages?.length,
+      stream: body.stream,
+      hasThinking: !!body.thinking,
+    },
+  });
+
   const transformedBody = provider.transformRequest(body);
+
+  logRequest({
+    timestamp: new Date().toISOString(),
+    requestId,
+    provider: providerContext.providerId,
+    phase: 'transformed',
+    data: transformedBody,
+    metadata: {
+      model: transformedBody.model,
+      messageCount: transformedBody.messages?.length,
+      stream: transformedBody.stream,
+      hasThinking: !!transformedBody.thinking,
+      thinking: transformedBody.thinking,
+    },
+  });
 
   const isStreaming = transformedBody.stream === true;
 
   if (isStreaming) {
-    await handleStreamingRequest(req, res, providerContext, transformedBody, startTime);
+    await handleStreamingRequest(req, res, providerContext, transformedBody, startTime, requestId);
   } else {
-    await handleNonStreamingRequest(req, res, providerContext, transformedBody, startTime);
+    await handleNonStreamingRequest(req, res, providerContext, transformedBody, startTime, requestId);
   }
 }
 
@@ -104,7 +135,8 @@ async function handleNonStreamingRequest(
   res: Response,
   ctx: RequestContext,
   transformedBody: ChatCompletionRequest,
-  startTime: number
+  startTime: number,
+  requestId: string
 ): Promise<void> {
   const provider = registry.getProvider(ctx.providerId)!;
   const headers = buildForwardHeaders(req);
@@ -118,6 +150,16 @@ async function handleNonStreamingRequest(
 
   if (!upstreamRes.ok) {
     const errorBody = await upstreamRes.text();
+    
+    logRequest({
+      timestamp: new Date().toISOString(),
+      requestId,
+      provider: ctx.providerId,
+      phase: 'error',
+      data: { status: upstreamRes.status, body: errorBody },
+      metadata: { upstreamUrl: ctx.upstreamUrl },
+    });
+
     res.status(upstreamRes.status);
     setResponseHeaders(res, upstreamRes);
     res.send(errorBody);
@@ -126,6 +168,20 @@ async function handleNonStreamingRequest(
   }
 
   const rawResponse = await upstreamRes.json() as ChatCompletionResponse;
+
+  logRequest({
+    timestamp: new Date().toISOString(),
+    requestId,
+    provider: ctx.providerId,
+    phase: 'upstream_response',
+    data: rawResponse,
+    metadata: {
+      status: upstreamRes.status,
+      choices: rawResponse.choices?.length,
+      usage: rawResponse.usage,
+    },
+  });
+
   const transformedResponse = provider.transformResponse(rawResponse, transformedBody);
 
   res.status(200);
@@ -140,7 +196,8 @@ async function handleStreamingRequest(
   res: Response,
   ctx: RequestContext,
   transformedBody: ChatCompletionRequest,
-  startTime: number
+  startTime: number,
+  requestId: string
 ): Promise<void> {
   const provider = registry.getProvider(ctx.providerId)!;
   const headers = buildForwardHeaders(req);
@@ -154,6 +211,16 @@ async function handleStreamingRequest(
 
   if (!upstreamRes.ok) {
     const errorBody = await upstreamRes.text();
+    
+    logRequest({
+      timestamp: new Date().toISOString(),
+      requestId,
+      provider: ctx.providerId,
+      phase: 'error',
+      data: { status: upstreamRes.status, body: errorBody },
+      metadata: { upstreamUrl: ctx.upstreamUrl },
+    });
+
     res.status(upstreamRes.status);
     setResponseHeaders(res, upstreamRes);
     res.send(errorBody);
@@ -173,6 +240,9 @@ async function handleStreamingRequest(
   let accumulatedReasoning = '';
   let accumulatedContent = '';
   const toolCallsMap = new Map<number, ToolCall>();
+  let chunkCount = 0;
+  let firstChunk: ChatCompletionChunk | null = null;
+  let lastChunk: ChatCompletionChunk | null = null;
 
   const reader = upstreamRes.body.getReader();
   const decoder = new TextDecoder();
@@ -216,6 +286,10 @@ async function handleStreamingRequest(
           try {
             const chunk = JSON.parse(jsonStr) as ChatCompletionChunk;
             const transformedChunk = provider.transformStreamChunk(chunk, transformedBody);
+
+            chunkCount++;
+            if (chunkCount === 1) firstChunk = transformedChunk;
+            lastChunk = transformedChunk;
 
             for (const choice of transformedChunk.choices) {
               if (choice.delta.reasoning_content) {
@@ -282,7 +356,32 @@ async function handleStreamingRequest(
     }
   } catch (err) {
     logger.error(`Stream error: ${err instanceof Error ? err.message : String(err)}`);
+    
+    logRequest({
+      timestamp: new Date().toISOString(),
+      requestId,
+      provider: ctx.providerId,
+      phase: 'error',
+      data: { error: err instanceof Error ? err.message : String(err) },
+      metadata: { chunkCount },
+    });
   } finally {
+    logRequest({
+      timestamp: new Date().toISOString(),
+      requestId,
+      provider: ctx.providerId,
+      phase: 'upstream_response',
+      data: {
+        chunkCount,
+        firstChunk,
+        lastChunk,
+        accumulatedContent: accumulatedContent.substring(0, 200),
+        accumulatedReasoning: accumulatedReasoning.substring(0, 200),
+        toolCallsCount: toolCallsMap.size,
+      },
+      metadata: { stream: true },
+    });
+
     res.end();
     logger.response(200, ctx.providerId, Date.now() - startTime);
   }
